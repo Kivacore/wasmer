@@ -40,7 +40,10 @@ pub fn fd_readdir<M: MemorySize>(
     }
     let mut buf_idx = 0usize;
 
-    let entries: Vec<(String, Filetype, u64)> = {
+    // Entries this process has cached that the backing directory did not
+    // list. They are checked after the directory's lock is released.
+    let mut cached_only: Vec<(String, InodeGuard)> = Vec::new();
+    let mut entries: Vec<(String, Filetype, u64)> = {
         let guard = working_dir.inode.read();
         match guard.deref() {
             Kind::Dir { path, entries, .. } => {
@@ -71,14 +74,11 @@ pub fn fd_readdir<M: MemorySize>(
                 );
                 let entry_names: std::collections::HashSet<_> =
                     entry_vec.iter().map(|(name, _, _)| name.clone()).collect();
-                entry_vec.extend(
+                cached_only.extend(
                     entries
                         .iter()
                         .filter(|(name, _)| !entry_names.contains(*name))
-                        .map(|(name, inode)| {
-                            let stat = inode.stat.read().unwrap();
-                            (name.clone(), stat.st_filetype, stat.st_ino)
-                        }),
+                        .map(|(name, inode)| (name.clone(), inode.clone())),
                 );
                 // adding . and .. special folders
                 // TODO: inode
@@ -120,6 +120,23 @@ pub fn fd_readdir<M: MemorySize>(
             | Kind::Epoll { .. } => return Ok(Errno::Notdir),
         }
     };
+
+    // A cached file or directory the backing directory did not list was
+    // removed outside this process: the host, or another process, removed it,
+    // and a lookup no longer finds it either. Entries that exist only in this
+    // process, such as pipes and sockets, are listed as before.
+    if !cached_only.is_empty() {
+        entries.extend(
+            cached_only
+                .into_iter()
+                .filter(|(_, inode)| state.fs.cached_entry_is_current(inode))
+                .map(|(name, inode)| {
+                    let stat = inode.stat.read().unwrap();
+                    (name, stat.st_filetype, stat.st_ino)
+                }),
+        );
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+    }
 
     for (cur_cookie, (entry_path_str, wasi_file_type, ino)) in
         (cookie + 1..).zip(entries.iter().skip(cookie as usize))

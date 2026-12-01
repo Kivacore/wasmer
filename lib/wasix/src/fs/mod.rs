@@ -1225,8 +1225,9 @@ impl WasiFs {
     /// recursively and the returned inode is the target.
     ///
     /// Directory `entries` are a lazy cache over the backing filesystem. When a
-    /// child name is already present in the current `Kind::Dir` or `Kind::Root`,
-    /// that cached inode wins. When a child is missing from a `Kind::Dir`, this
+    /// child name is already present in the current `Kind::Root`, or in the
+    /// current `Kind::Dir` and still current (see `cached_entry_is_current`),
+    /// that cached inode wins; a stale one is dropped and looked up again. When a child is missing from a `Kind::Dir`, this
     /// resolver builds the backing path for that one component, checks the
     /// ephemeral symlink table, then calls `root_fs.symlink_metadata()` without
     /// following symlinks. Based on that metadata it materializes a `Kind::Dir`,
@@ -1236,15 +1237,53 @@ impl WasiFs {
     ///
     /// Cached directory entries are part of the guest-visible directory model,
     /// not merely an implementation detail. A later `fd_readdir` over a backing
-    /// directory must merge these cached children with host children instead of
-    /// hiding non-preopen cache entries; otherwise cleanup and tree-walking code
-    /// can miss inodes that this resolver can still reach.
+    /// directory must merge the cached children this resolver can still reach
+    /// with host children; otherwise cleanup and tree-walking code can miss
+    /// them.
     ///
-    /// This function is therefore not a full synchronization pass. It observes
-    /// the backing filesystem on cache misses, but cached entries are reused
-    /// without re-statting. Syscalls that mutate the filesystem are responsible
-    /// for keeping the inode cache and ephemeral symlink map coherent with their
-    /// changes.
+    /// This function is not a full synchronization pass. It observes the
+    /// backing filesystem on cache misses, and re-stats a cached file or
+    /// directory before reusing it, because the backing filesystem can change
+    /// outside this process (the host, or another process with its own cache).
+    /// Syscalls that mutate the filesystem remain responsible for keeping the
+    /// inode cache and ephemeral symlink map coherent with their changes.
+    /// Whether a cached directory entry still matches the backing filesystem.
+    ///
+    /// The inode cache belongs to this process (and the processes that share
+    /// its `WasiFs`), but the backing filesystem does not: the host, or another
+    /// process with a cache of its own, can remove a file or replace it with a
+    /// directory without this cache hearing of it. A file or directory inode is
+    /// current while the backing filesystem has an entry of the same kind at
+    /// its path. Inodes without a backing path (virtual files and directories,
+    /// pipes, sockets, symlinks) exist only here and are always current.
+    ///
+    /// Takes the inode's own lock only: do not call it while holding the lock
+    /// of the directory the inode is cached in.
+    pub(crate) fn cached_entry_is_current(&self, inode: &InodeGuard) -> bool {
+        let guard = inode.read();
+        let (path, is_dir) = match guard.deref() {
+            Kind::File { path, .. } => (path, false),
+            Kind::Dir { path, .. } => (path, true),
+            _ => return true,
+        };
+
+        if path.as_os_str().is_empty() {
+            return true;
+        }
+
+        match self.root_fs.symlink_metadata(path) {
+            Ok(metadata) => {
+                let file_type = metadata.file_type();
+                if is_dir {
+                    file_type.is_dir()
+                } else {
+                    !file_type.is_dir() && !file_type.is_symlink()
+                }
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Resolves `path_str` from `cur_inode`, returning the resolved inode and
     /// the preopen (or root) that owns it.
     fn get_inode_at_path_inner(
@@ -1345,6 +1384,29 @@ impl WasiFs {
             };
 
             'component_lookup: loop {
+                // 0. Drop a stale cached entry
+                // --
+                // A cached file or directory that the backing filesystem no
+                // longer has, or now has as another kind, is removed, so that
+                // the lookup below reads the filesystem again. The directory
+                // and the entry are locked one after the other, never nested.
+                let cached = match cur_inode.read().deref() {
+                    Kind::Dir { entries, .. } => entries.get(component_str).cloned(),
+                    _ => None,
+                };
+                if let Some(cached) = cached
+                    && !self.cached_entry_is_current(&cached)
+                {
+                    let mut guard = cur_inode.write();
+                    if let Kind::Dir { entries, .. } = guard.deref_mut()
+                        && entries
+                            .get(component_str)
+                            .is_some_and(|entry| entry.ino() == cached.ino())
+                    {
+                        entries.remove(component_str);
+                    }
+                }
+
                 // 1. Read-Only Lookup Phase
                 // --
                 // Match current inode against known entry types, and if it happens
@@ -3450,6 +3512,64 @@ mod tests {
             child.read().deref(),
             Kind::File { path, .. } if path == Path::new("/host/dir1/file1")
         ));
+    }
+
+    /// A process caches each path it looks up, but the file system can change
+    /// without it: the host, or another process with a cache of its own, can
+    /// remove a file, or replace it with a directory. A cached entry that no
+    /// longer matches the file system must not be used.
+    #[tokio::test]
+    async fn cached_entries_follow_changes_made_outside_the_process() {
+        let tmp = RootFileSystemBuilder::default().build_tmp();
+        let mount_fs = virtual_fs::MountFileSystem::new();
+        mount_fs
+            .mount(Path::new("/"), Arc::new(tmp.clone()))
+            .unwrap();
+        let inodes = WasiInodes::new();
+        let wasi_fs = WasiFs::new_with_preopen(
+            &inodes,
+            &[],
+            &["/".to_string()],
+            WasiFsRoot::from_mount_fs(mount_fs),
+        )
+        .unwrap();
+        let lookup =
+            |path: &str| wasi_fs.get_inode_at_path(&inodes, crate::VIRTUAL_ROOT_FD, path, true);
+        let is_dir = |inode: &InodeGuard| matches!(inode.read().deref(), Kind::Dir { .. });
+        let create_file = |path: &str| {
+            tmp.new_open_options()
+                .write(true)
+                .create(true)
+                .open(Path::new(path))
+                .unwrap();
+        };
+
+        // A file replaced by a directory.
+        create_file("/notes");
+        assert!(!is_dir(&lookup("/notes").unwrap()));
+        tmp.remove_file(Path::new("/notes")).unwrap();
+        tmp.create_dir(Path::new("/notes")).unwrap();
+        create_file("/notes/x.md");
+        assert!(is_dir(&lookup("/notes").unwrap()));
+        assert!(!is_dir(&lookup("/notes/x.md").unwrap()));
+
+        // A directory replaced by a file.
+        tmp.create_dir(Path::new("/pages")).unwrap();
+        create_file("/pages/a.md");
+        lookup("/pages/a.md").unwrap();
+        tmp.remove_file(Path::new("/pages/a.md")).unwrap();
+        tmp.remove_dir(Path::new("/pages")).unwrap();
+        create_file("/pages");
+        assert!(!is_dir(&lookup("/pages").unwrap()));
+        assert_eq!(lookup("/pages/a.md").unwrap_err(), Errno::Notdir);
+
+        // A file removed: it is gone, and a directory listing leaves it out.
+        create_file("/gone");
+        let gone = lookup("/gone").unwrap();
+        assert!(wasi_fs.cached_entry_is_current(&gone));
+        tmp.remove_file(Path::new("/gone")).unwrap();
+        assert!(!wasi_fs.cached_entry_is_current(&gone));
+        assert_eq!(lookup("/gone").unwrap_err(), Errno::Noent);
     }
 
     #[tokio::test]
